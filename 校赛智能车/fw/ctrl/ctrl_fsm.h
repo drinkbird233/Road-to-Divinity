@@ -58,6 +58,10 @@ float fsm_err_lv(void);
 void  fsm_set_speeds(float v_straight, float v_corner);
 void  fsm_get_speeds(float *v_straight, float *v_corner);
 
+/* ---- 长直道加速值（串口 S 第 7 个参数 2026-11-30）---- v<=0 表示不改 */
+void  fsm_set_boost(float v);
+void  fsm_get_boost(float *v);
+
 /* ---- 环岛速度（串口 S）---- v<=0 表示该项不改 */
 void  fsm_set_loop_speed(float v_circle, float v_hex);
 void  fsm_get_loop_speed(float *v_circle, float *v_hex);

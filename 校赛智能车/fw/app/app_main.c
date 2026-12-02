@@ -1011,22 +1011,24 @@ static void cli_exec(void)
          * ⚠️ 改完一定跑一圈验收：环岛 [el] 7 要 <12s 且不是靠超时退出。 */
         p = cli_skip(p + 1);
         if (*p == '\0') {
-            float vs, vc, vc2, vh, kp, acc, deg, vt, bk, in, out;
+            float vs, vc, vc2, vh, kp, acc, deg, vt, bk, in, out, vb2;
             int32_t bmm; float bv;
             fsm_get_speeds(&vs, &vc);
             fsm_get_blind(&bmm, &bv);
             fsm_get_loop_speed(&vc2, &vh);
+            fsm_get_boost(&vb2);
             ctrl_get_turn(&kp, &acc, &deg, &vt, &bk, &in, &out);
-            app_log("[cli] S vs=%d vc=%d blind=%d(%ldmm) loop=%d/%d turn=%d brake=%d\r\n",
+            app_log("[cli] S vs=%d vc=%d blind=%d(%ldmm) loop=%d/%d turn=%d brake=%d boost=%d\r\n",
                     (int)vs, (int)vc, (int)bv, (long)bmm,
-                    (int)vc2, (int)vh, (int)vt, (int)bk);
+                    (int)vc2, (int)vh, (int)vt, (int)bk, (int)vb2);
         } else {
             int32_t vs  = cli_num(&p); p = cli_skip(p);
             int32_t vc  = cli_num(&p); p = cli_skip(p);
             int32_t vb  = cli_num(&p); p = cli_skip(p);
             int32_t vl  = cli_num(&p); p = cli_skip(p);
             int32_t vt  = cli_num(&p); p = cli_skip(p);
-            int32_t bk  = cli_num(&p);
+            int32_t bk  = cli_num(&p); p = cli_skip(p);
+            int32_t bo  = cli_num(&p);   /* 第 7 个：长直道加速值 */
             int32_t bmm; float bv;
 
             /* fsm_set_speeds 内部：<=0 表示不改 */
@@ -1039,6 +1041,7 @@ static void cli_exec(void)
                 fsm_set_blind(bmm, (float)vb);       /* 距离预算不变，只改速度 */
             }
             if (vl > 0) fsm_set_loop_speed(0.0f, (float)vl);
+            if (bo > 0) fsm_set_boost((float)bo);
             if (vt > 0 || bk > 0) {
                 /* ctrl_set_turn 的语义：>=0 才写，所以 -1 = 不改 */
                 ctrl_set_turn(-1.0f, -1.0f, -1.0f,
@@ -1046,14 +1049,15 @@ static void cli_exec(void)
                               (bk > 0) ? (float)bk : -1.0f, -1.0f, -1.0f);
             }
             {
-                float vs2, vc2, vc3, vh2, kp2, acc2, deg2, vt2, bk2, in2, out2;
+                float vs2, vc2, vc3, vh2, kp2, acc2, deg2, vt2, bk2, in2, out2, vb3;
                 fsm_get_speeds(&vs2, &vc2);
                 fsm_get_blind(&bmm, &bv);
                 fsm_get_loop_speed(&vc3, &vh2);
+                fsm_get_boost(&vb3);
                 ctrl_get_turn(&kp2, &acc2, &deg2, &vt2, &bk2, &in2, &out2);
-                app_log("[cli] set S vs=%d vc=%d blind=%d(%ldmm) loop=%d/%d turn=%d brake=%d\r\n",
+                app_log("[cli] set S vs=%d vc=%d blind=%d(%ldmm) loop=%d/%d turn=%d brake=%d boost=%d\r\n",
                         (int)vs2, (int)vc2, (int)bv, (long)bmm,
-                        (int)vc3, (int)vh2, (int)vt2, (int)bk2);
+                        (int)vc3, (int)vh2, (int)vt2, (int)bk2, (int)vb3);
             }
         }
         break;

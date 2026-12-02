@@ -80,9 +80,43 @@ static const loop_cfg_t s_loop_tbl[2] = {
 
 static fsm_out_t s_o;
 
-/* 运行时可调的直道 / 弯道目标速度（串口 c 命令修改，不用重新编译） */
+/* 【2026-11-30 21:25 按里程区间加速（用户指定方案）】
+ *
+ * 基准里程取自跑通的 run_204417（300/350 版，全程 14051 mm）：
+ *   弯位  618 / 1036 / 3808 / 4779 / 5251 / 7141 / 7534
+ *   断口  7869 → 出断口 9434 ; 环岛入口 10563 ; 终点 14051
+ *
+ * 只给长段开窗，每段末尾统一预扣 CFG_BOOST_LEAD_MM(200 mm) 当减速距离：
+ *   400→300 需 83 ms(33 mm)，300→150 由 TURN90 刹车相 125 ms(约 30 mm)，
+ *   合计不到 120 mm，留 200 mm 有 80 mm 余量吸收打滑/起点误差。
+ *
+ * 不进表的段（太短，加了来不及退，或用户明确不要）：
+ *   起点→弯1 618 / 弯1→弯2 418 / 弯4→弯5 472 / 弯6→弯7 393 / 弯7→断口 335
+ *   弯5→弯6 1890 是 S 弯（元素判成 EL_CORNER），本表不覆盖，速度仍走 300。
+ *
+ * ⚠️ 里程随发车点、地面打滑会漂 1~4%，所以窗只做"允许加速"的上位条件，
+ *    仍保留 err/压线路数的安全闸（见下面 keep）——
+ *    万一里程漂到窗内但车其实在弯上，线一偏就退，不会带错元素。 */
+static const int32_t s_boost_win[][2] = {
+    {1200,  3558},   /* 弯2 出弯 → 弯3 前 250 */
+    {3950,  4529},   /* 弯3 出弯 → 弯4 前 250 */
+    {9450, 10313},   /* 出断口 → 环岛入口前 250 */
+                            /* 【21:50】起点 9550→9450：出断口(9434)后立刻加速，
+                             * 原来要等 116 mm 才进窗，用户看着"不明显"就是这个。
+                             * 终点同步提前到 10313，给 400/430 都留足 250 mm 减速距离。 */
+};
+#define BOOST_WIN_N ((uint8_t)(sizeof(s_boost_win) / sizeof(s_boost_win[0])))
+
+/* 运行时的直道 / 弯道目标速度（串口 c 命令修改，不用重新编译） */
 static float     s_v_straight = CFG_V_STRAIGHT;
 static float     s_v_corner   = CFG_V_CORNER;
+
+/* 【2026-11-30 分段提速】长直道加速目标值。
+ * 开不开窗由 s_boost_win 里程表决定，不再用"线居中多久"这种间接判据。 */
+static float     s_v_boost    = CFG_V_BOOST;
+/* 【2026-11-30】进 TURN90 那一刻的速度指令，给刹车相算时长用。
+ * 不能在刹车相里现读 s_o.v_cmd：那玩意儿在刹车相第一拍就被置 0 了。 */
+static float     s_v_turn_entry;
 
 /* 盲走参数也能在线改（串口 B 命令）。宏只是上电默认值。
  * 为什么要在线改：这张图的断口长度一变就得重新编译，太慢；
@@ -127,6 +161,11 @@ static uint8_t   s_sign_n;
 static uint32_t  s_flip_t[4];
 static uint8_t   s_flip_n;
 static uint8_t   s_relock;       /* 重新锁线计数 */
+/* 【2026-11-26】SEEK 里"贴上线"的连续里程计时。
+ * s_seek_run=1 表示当前正处在一段 |err| 达标的过程中，s_seek_d0 是这段的起点里程；
+ * 中间只要有一拍不达标就清零重来。详见 app_config.h 的 CFG_SEEK_HOLD_MM。 */
+static uint8_t   s_seek_run;
+static int32_t   s_seek_d0;
 static uint8_t   s_armed;
 static uint32_t  s_t_edge;       /* "线贴最边"持续多久，用来区分直角弯和环岛 */
 static uint32_t  s_t_edge_last;  /* 环岛入口形态最近一次命中的时刻（2026-11-24） */
@@ -166,6 +205,47 @@ static uint8_t   s_pre_ok;       /* 中止判据的连续成立拍数 */
  * 中止判据会在车还在拐点上、传感器还看得见来路那条线时把转弯取消。
  * 只有"线偏到边缘"（|err| 大）触发的，才可能是 45° 斜切，才需要中止。 */
 static uint8_t   s_pre_wide;
+
+/* ============ 宽黑锁存（2026-11-26 新增）============
+ * 问题（run_201650 第 7 个弯）：拐点的宽黑只持续了**不到 30 ms**，
+ * 而提前入弯要求「宽黑连续成立 CFG_PRE_TURN_HOLD_MS」才动手。
+ * 那一次宽黑出现的那一拍条件全满足、计时也起了，但线在 hold 到点之前就断了，
+ * 于是 s_pre_run 被清零 —— 结果第 7 个弯**完全没转**，
+ * 车直着冲进断口，SEEK 找线 14 s 后停车，整趟报废。
+ *
+ * 判据本身没错（宽黑确实是直角弯的标志），错的是「要求它持续」这件事：
+ * 车压在拐点上的时间取决于横向位置，可能 20 ms 也可能 200 ms。
+ *
+ * 所以改成：**宽黑出现一次就锁存**，记下里程和方向；
+ * 之后 CFG_WIDE_LATCH_MM(200) 内如果线丢了，就按直角弯转过去。
+ *   · 撑满 hold → 还是走原来的"提前入弯"（更快，车还在拐点上）；
+ *   · 没撑满就丢线 → 走这里的锁存，转的时机略晚（约 30~60 mm），但不漏。
+ * 200 mm 的依据：实测从拐点宽黑到彻底丢线的距离是 30~60 mm，
+ * 留 3 倍余量；再大就会把"弯后紧接着的断口"误判成第二个弯
+ * （断口处没有宽黑，所以只要锁存过期就够了）。 */
+static int32_t   s_d_wide = -100000;   /* 最后一次看到"宽黑"的里程 */
+static uint32_t  s_t_wide = 0u;        /* 最后一次看到"宽黑"的时刻（ms）
+                                        * 与 s_d_wide 同时刷新，给锁存加时间闸：
+                                        * 断口前那一小段直线里的宽黑会过期，
+                                        * 丢线时就不会被当成第 8 个直角弯。 */
+static int8_t    s_wide_dir = 1;       /* 那次宽黑判出来的转向（+1 右 / -1 左） */
+
+/* ===== 【2026-11-26 · 直拐模式（CFG_FLY_ENABLE）】=====
+ * 看到宽黑的那一拍就把方向盘打满，不减速、不停车、不定角，靠补线一路拐过去。
+ *
+ * 为什么必须"当场打满"而不是等位置环把误差顶上去（run_220831 实测）：
+ *   宽黑（拐点）在 dist=491，车实际打满在 dist=583 —— 晚了 92 mm。
+ *   450 mm/s 下这一圈转弯半径 R=v/ω=450/3.84≈117 mm，
+ *   而传感器在转心前 100 mm。几何上要求"转心离拐点 = R"才能把传感器送回新线，
+ *   即 d=117 mm；晚 54~92 mm 后 d 只剩 8~54 mm，落点偏 R−d = 60~110 mm，
+ *   比 ±27 mm 的量程大 2~4 倍 → 整段转弯都看不见线 → 车在场上画圈。
+ *   当场打满时 d=100 mm（传感器刚压到拐点），落点只偏 17 mm ≈ 1.9 个单位，看得见。
+ * 所以这里给的不是"角度"，是"立刻"：e_bias 直接顶到饱和，比比例项快 40~90 mm。 */
+static uint8_t   s_fly_on;      /* 1 = 正在按直拐模式拐这个弯 */
+static int8_t    s_fly_dir = 1; /* 转向（+1 右 / -1 左） */
+static float     s_fly_yaw0;    /* 触发时的航向（用来量转了多少度） */
+static uint8_t   s_fly_lost;    /* 触发后是否真的丢过线（防止"还看得见线"时提前结束） */
+
 /* 触发那一拍的形态快照（调试用，日志 [turn] ... cnt= e= 打出来） */
 static int32_t   s_d_loop_exit = -100000;  /* 上一次出环岛的里程（连进冷却用） */
 static float     s_loop_yaw0;              /* 判进环岛那一刻的航向（强制转弯的基准） */
@@ -285,10 +365,12 @@ static float turn_dir_corner(int cnt, int le, int re, float err)
 }
 
 /* ===== 断口判据（docs/21 三重同意 + 里程兜底，2026-11-24 实车改成"或"）=====
- * 抽成函数是因为它现在有**三个调用点**：
- *   ① EL_STRAIGHT 丢线、② EL_CORNER 丢线、③ STRAIGHT 里"线只在最边缘"。
+ * 抽成函数是因为它现在有**四个调用点**：
+ *   ① EL_STRAIGHT 丢线、② EL_CORNER 丢线、③ STRAIGHT 里"线只在最边缘"、
+ *   ④ EL_SEEK 丢线（2026-11-27 补：第 7 弯出弯带偏移 → 落进 SEEK → 断口前停死）。
  * 原来只写在 ①，所以车一旦被判进 EL_CORNER 再丢线，盲走**永远不会触发**
- * —— 实测就这样在断口前爬了 10.5 s 然后停车（见 blind_want 的调用点注释）。 */
+ * —— 实测就这样在断口前爬了 10.5 s 然后停车（见 blind_want 的调用点注释）。
+ * ⚠️ 以后再加新的"会丢线"的状态，一定要把这条判据补上，否则又是一次同样的坑。 */
 static uint8_t blind_win_on(void)
 {
     return (uint8_t)((s_blind_win_max > s_blind_win_min) ? 1u : 0u);
@@ -313,6 +395,13 @@ static uint8_t blind_cnt_ok(void)
  * 而 REQ_DIR 常配 +1(右) → seq_ok 恒 0 → 盲走**静默永不触发**。 */
 static uint8_t blind_seq_ok(void)
 {
+    /* 【2026-11-27 22:40】REQ_DIR=2：只要"最后两弯同向"，不指定左右。
+     * 地图旋转 180° 反过来摆是正常摆法（用户现场就是这么跑的），
+     * 原来的 REQ_DIR=1（右右）反摆后变成左左，恒不成立 → 盲走静默永不触发。
+     * "同向"这个关系在旋转/镜像下都不变，所以它是唯一与摆法无关的判据。 */
+    if (s_blind_req_dir == 2) {
+        return (uint8_t)((s_dir_h1 != 0 && s_dir_h1 == s_dir_h2) ? 1u : 0u);
+    }
     if (s_dir_force != 0) {
         return (uint8_t)((s_blind_req_dir == 0 ||
                           s_blind_req_dir == s_dir_force) ? 1u : 0u);
@@ -332,6 +421,15 @@ static uint8_t blind_want(int32_t d)
     if (blind_cnt_ok() && blind_seq_ok()) return 1u;
     if (blind_win_hit(d))                 return 1u;
     return 0u;
+}
+
+/* 【2026-11-27】是不是"离上一个直角弯已经足够远了"。
+ * 只给"零延迟进盲走"那条路用：转完那一拍线本来就不在视野里，
+ * 判据也成立，但那是转弯姿态不是断口。见 CFG_BLIND_ARM_MM 的注释。 */
+static uint8_t blind_past_turn(int32_t d)
+{
+    if (s_d_turn_exit < 0) return 1u;
+    return (uint8_t)((d - s_d_turn_exit) >= (int32_t)CFG_BLIND_ARM_MM);
 }
 
 /* 前向声明。enter() 的定义在下面（原文件顺序如此），而 blind_go() 要用它：
@@ -366,6 +464,12 @@ static void enter(element_id_t el, int32_t d, float yaw, uint32_t t)
      * 不清的话，刚出弯、线还在视野边缘（cnt=1、err=3.0）那几拍会被当成
      * "前方有直角弯"，车会连转两个 90°。 */
     if (el != EL_STRAIGHT) s_pre_armed = 0u;
+    /* 【分段提速】提速改成纯里程窗（见 s_boost_win），进直道不需要额外初始化：
+     * 速度每拍按 dist 现算，换元素自然也就不用清状态。 */
+    /* 【刹车相自适应】进弯前先把"当时的速度指令"存下来（见 CFG_TURN_ENTRY_V 注释）。 */
+    if (el == EL_TURN90) s_v_turn_entry = s_o.v_cmd;
+    /* 直拐模式只在直道里活着：换元素就收手，免得把 e_bias 带到别的元素去 */
+    if (el != EL_STRAIGHT) s_fly_on = 0u;
     /* 进盲走：形状锁存清零，等出口重新积累 */
     if (el == EL_BLIND) {
         s_loop_seen   = 0u;
@@ -387,6 +491,10 @@ static void enter(element_id_t el, int32_t d, float yaw, uint32_t t)
         s_d_turn_exit = d;      /* 转完冷却的起点（毫米） */
         s_turn_pre    = 0u;
         s_pre_ok      = 0u;
+        /* 宽黑锁存必须清掉：车转完可能还站在拐点的宽黑上，
+         * 不清的话"转完 → 再丢线"会命中的是**同一个**宽黑，连着再转 90°。 */
+        s_d_wide      = -100000;
+        s_t_wide      = t;      /* 时间戳一并作废 */
     }
     /* 离开盲走就把"里程窗锁定"清掉：下次从别的路径（视觉/补线/扫回）进盲走时，
      * 出口仍按原来的"看到线就退出"，不受里程约束。 */
@@ -405,6 +513,8 @@ static void enter(element_id_t el, int32_t d, float yaw, uint32_t t)
     s_t_corner = 0u;
     s_t_lost = 0u;
     s_relock = 0u;
+    s_seek_run = 0u;
+    s_seek_d0  = d;
 }
 
 /* 进入直角弯：先按常规 enter()，再把"往哪转、转到多少"一次算好。
@@ -506,6 +616,11 @@ void fsm_arm(void)
     s_turn_pre  = 0u;
     s_pre_ok    = 0u;
     s_pre_wide  = 0u;
+    s_d_wide    = -100000;  /* 上一圈见到的宽黑不能带进新的一圈 */
+    s_t_wide    = 0u;       /* 时间戳一并归零 */
+    s_wide_dir  = 1;
+    s_fly_on    = 0u;       /* 直拐模式状态同样不带进新的一圈 */
+    s_fly_lost  = 0u;
     s_blind_needlost = 0u;
     s_t_edge      = 0u;     /* 环岛入口的贴边计时，不能带进新的一圈 */
     s_t_edge_last = 0u;
@@ -669,7 +784,30 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
         s_o.e_bias   = 0.0f;
         s_o.kp_scale = 1.0f;
         s_o.yaw_hold = 1u;
-        set_speed_target(s_v_straight);
+        /* 【2026-11-30 21:25 里程窗加速】撞在 s_boost_win 的区间里就跑 CFG_V_BOOST，
+         * 出区间立刻回 CFG_V_STRAIGHT。窗的终点已经预扣了 200 mm 减速距离。
+         *
+         * 只改"目标速度"，不参与任何元素切换，所以最坏结果只是这一段快/慢。
+         * 另配一道安全闸：线偏出 0.9 或压到 3 路就当拍退速 ——
+         * 万一里程因打滑漂进窗口而车其实在弯上，这条会兜住。
+         * 必须放在 if (!trk) 之前：要看 trk/line/err。 */
+        {
+            uint8_t in_win = 0u;
+            uint8_t i;
+            for (i = 0u; i < BOOST_WIN_N; i++) {
+                if (dist_mm >= s_boost_win[i][0] && dist_mm < s_boost_win[i][1]) {
+                    in_win = 1u;
+                    break;
+                }
+            }
+            if (in_win && trk && line &&
+                absf(err) <= CFG_BOOST_EXIT_ERR &&
+                trk->count < CFG_BOOST_CNT_EXIT) {
+                set_speed_target(s_v_boost);
+            } else {
+                set_speed_target(s_v_straight);
+            }
+        }
 
         if (!trk) break;
 
@@ -811,7 +949,13 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
             uint8_t edge = (uint8_t)((CFG_PRE_TURN_EDGE_EN &&
                                       (absf(err) >= s_pre_err)) ? 1u : 0u);
             uint8_t wide = (uint8_t)((trk->count >= CFG_PRE_TURN_CNT &&
-                                      trk->count < 8u) ? 1u : 0u);
+                                      trk->count <= CFG_FLY_MAX_CNT) ? 1u : 0u);
+            /* 【2026-11-27 22:40 加 cnt <= CFG_FLY_MAX_CNT(6) 上限】
+             * 原来只卡下界（>=5）和 <8，于是 7 路全黑也算"线变宽"。
+             * 实测真直角的宽黑是 **5 路**（偶 6），7 路是车身斜着压线时
+             * 来路+去路两条胶带在 8 路上的投影 —— 断口前斜压最常见。
+             * 用户现场：车到断线处偶尔被拐一次直角，车身偏掉，走不到对面黑线。
+             * 这一条同时管住"提前入弯"和"宽黑锁存"两条路，因为都读 wide。 */
             /* 环岛区不许抢：六边形入口同样是"线变宽"，而且它要的是"进环岛"
              * 而不是"转 90°"。这里只按"已经走过盲走"来分区 —— 大赛道上
              * 直角弯全在断口之前，走完盲走后没有 90° 弯，所以关掉不吃亏；
@@ -819,6 +963,18 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
             uint8_t loop_zone = (uint8_t)((CFG_LOOP_AFTER_BLIND &&
                                            (s_blind_done || s_dbg_postblind))
                                           ? 1u : 0u);
+
+            /* 宽黑锁存：不管后面的 hold 能不能撑满，先记下"在哪儿、往哪转"。
+             * 万一宽黑只闪了一两拍就丢线，丢线分支会靠这个锁存把弯转出来
+             * （见 s_d_wide 的注释：run_201650 第 7 个弯就是这样漏掉的）。 */
+            if (s_pre_on && !loop_zone && line && wide) {
+                s_d_wide   = dist_mm;
+                s_t_wide   = tick_ms;   /* 【22:55】时间戳同步刷新，给锁存加时间闸 */
+                s_wide_dir = (int8_t)((turn_dir_corner((int)trk->count,
+                                                       (int)trk->left_edge,
+                                                       (int)trk->right_edge,
+                                                       err) > 0.0f) ? 1 : -1);
+            }
 
             /* 【2026-11-25 加：转完冷却（按里程）】
              * 实测（run_221510，v_turn=40）第 5、6 个弯只隔 **82 mm**：
@@ -863,6 +1019,57 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
             }
         }
 
+        /* ===== 1.7 【直拐模式 2026-11-26】看到宽黑的那一拍就把方向盘打满 =====
+         *
+         * 这是"把直角当急弯、不减速直接拐过去"的执行机构。它不判角度、不减速、
+         * 不进 EL_TURN90，只做一件事：把 e_bias 顶到饱和，让位置环立刻输出 ±220°/s。
+         *
+         * 为什么不靠比例项自己涨上去（run_220831 实测，见 app_config.h 的几何推导）：
+         *   宽黑在 491 → 比例项到满舵在 583，晚 92 mm；450 mm/s 下转弯半径 117 mm，
+         *   几何要求"转心离拐点 = 117 mm"，晚这一下只剩 8~54 mm，
+         *   落点偏 60~110 mm ≫ 传感器量程 ±27 mm → 整段转弯看不见线 → 场上画圈。
+         *   当场打满时落点只偏 17 mm，看得见，位置环随后自己收。
+         *
+         * 结束条件（三个，任一成立就收手）：
+         *   ① 丢过线之后又看见线 —— 拐过来了，交回位置环
+         *   ② 已经转了 CFG_FLY_MAX_DEG —— 拐过头了，收手让车走直线（交给保险丝）
+         *   ③ 换元素（enter() 里清） */
+        if (CFG_FLY_ENABLE) {
+            int32_t cool_ok = (s_d_turn_exit < 0) ||
+                              ((dist_mm - s_d_turn_exit) >= (int32_t)CFG_FLY_COOL_MM);
+            /* 和上面同一条分区规则：走过盲走的赛道上没有 90° 弯，别在这里抢环岛 */
+            uint8_t fly_loop_zone = (uint8_t)((CFG_LOOP_AFTER_BLIND &&
+                                               (s_blind_done || s_dbg_postblind))
+                                              ? 1u : 0u);
+
+            if (!s_fly_on && s_pre_armed && !fly_loop_zone && cool_ok &&
+                (s_t_edge == 0u) && line &&
+                (gyro_abs < CFG_FLY_ARM_DPS) &&   /* 必须正在走直线：斜着压线会读成假宽黑 */
+                (trk->count >= CFG_PRE_TURN_CNT) &&
+                (trk->count <= CFG_FLY_MAX_CNT)) {  /* 7 路黑 = 斜压线的假宽黑，见宏注释 */
+                s_fly_on   = 1u;
+                s_fly_lost = 0u;
+                s_fly_yaw0 = yaw;
+                s_fly_dir  = (int8_t)((turn_dir_corner((int)trk->count,
+                                                       (int)trk->left_edge,
+                                                       (int)trk->right_edge,
+                                                       err) > 0.0f) ? 1 : -1);
+            }
+
+            if (s_fly_on) {
+                if (!line) s_fly_lost = 1u;
+                if (s_fly_lost && line) {
+                    s_fly_on      = 0u;     /* ① 抓回新线 */
+                    s_d_turn_exit = dist_mm;/* 转完冷却：车身可能还压在同一个拐点的宽黑上 */
+                } else if (absf(wrap180f(yaw - s_fly_yaw0)) > CFG_FLY_MAX_DEG) {
+                    s_fly_on      = 0u;     /* ② 拐过头，收手 */
+                    s_d_turn_exit = dist_mm;
+                } else {
+                    s_o.e_bias = (float)s_fly_dir * CFG_FLY_BIAS;
+                }
+            }
+        }
+
         /* 2) 丢线：盲走区 or 急弯丢线。用"丢线前的误差"区分：
          *    丢之前居中 → 是断线（盲走区）；丢之前偏很大 → 是急弯冲出视野。 */
         if (!trk->valid) {
@@ -874,6 +1081,26 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
                  * 进 EL_BLIND 后 kp_scale=0（位置环断开）→ 车头回正 → 直冲出去。
                  * 这是"弯道冲出去"的直接原因之一。 */
             }
+            /* 【2026-11-27 · 断口零延迟】盲走判据一旦成立，**第一拍就切**，
+             * 不再等 CFG_TURN_CONFIRM_FAST_MS / CFG_BLIND_ARM_MS 的确认窗。
+             *
+             * 用户实测 4~5 次："第 7 个直角弯后到断线处，丢线那一瞬间左转，
+             * 车身一偏，出断口就再也对不上对面黑线。"
+             * 机理就在这里：确认窗里状态机还停在 STRAIGHT，位置环仍在按
+             * "最后一次误差 + 斜率"外推打舵（ctrl_core.c 的断口外推）。
+             * 断口前最后几帧线已经被裁到视野边缘，s_err_lv 常年是 ±2~3，
+             * 外推当场给出 w = 85×3 ≈ 255（顶到 W_MAX）—— 车就在丢线那一拍
+             * 被硬转一下，正是"丢线瞬间左转"。
+             * 而 blind_want() 此时已经是"转满 7 个弯 + 最近两弯同向"的强先验，
+             * 再等 30~60 ms 没有任何收益，只有这一下打舵的代价。
+             *
+             * 切进 EL_BLIND 后 kp_scale=0、yaw_hard=1（见 blind_go），
+             * 位置环当场断开，改由 IMU 硬保持"发车朝向 +180°"，一个舵都不再打。 */
+            if (blind_past_turn(dist_mm) && blind_want(dist_mm)) {
+                blind_go(dist_mm, yaw, tick_ms, 0u);
+                break;
+            }
+
             /* 偏着丢 → 直角弯特征，用快档；居中丢 → 断口/反光，用慢档 */
             if ((tick_ms - s_t_lost) >=
                 ((absf(s_err_lv) >= CFG_TURN_ARM_ERR)
@@ -911,6 +1138,37 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
                  * 找不到就由 CFG_LOST_STOP_MS 兜底停车。**宁可慢，不许转错。** */
                 if (s_loop_done) {
                     enter(EL_SEEK, dist_mm, yaw, tick_ms);
+                    break;
+                }
+
+                /* ===== 【宽黑锁存 · 2026-11-26】=====
+                 * 见过拐点的宽黑、但宽黑没撑满 CFG_PRE_TURN_HOLD_MS 就丢线了 →
+                 * 仍然按直角弯转过去，绝不直冲。
+                 *
+                 * 实测代价（run_201650 第 7 个弯）：宽黑只闪了不到 30 ms，
+                 * 提前入弯的计时被清零，于是**完全没转**，车直冲进断口，
+                 * SEEK 找线 14 s 后停车，整趟作废。
+                 *
+                 * 为什么放在这里而不是提前入弯那个块里：
+                 *   · 那个块要求 `line`（线还在），而我们要处理的正是"线已经丢了"；
+                 *   · 断口前没有宽黑，锁存早就过期，所以不会把断口误判成弯；
+                 *   · 走过环岛之后只剩终点，上面的 s_loop_done 已经拦掉了。
+                 *
+                 * 转向用锁存时记下的方向（s_wide_dir），不用丢线前的 err ——
+                 * 拐点那一拍 err 往往只有 ±1，符号不可靠。 */
+                if (s_pre_on && s_pre_armed && (s_d_wide > -100000) &&
+                    ((dist_mm - s_d_wide) >= 0) &&
+                    ((dist_mm - s_d_wide) <= (int32_t)CFG_WIDE_LATCH_MM) &&
+                    ((uint32_t)(tick_ms - s_t_wide) <= CFG_WIDE_LATCH_MS) &&
+                    ((s_d_turn_exit < 0) ||
+                     ((dist_mm - s_d_turn_exit) >= (int32_t)CFG_TURN_COOL_MM))) {
+                    s_d_wide      = -100000;    /* 用掉就清：一个宽黑只许转一次 */
+                    s_trig_cnt    = 0u;         /* 已经没有当前帧了 */
+                    s_trig_err100 = (int16_t)(s_err_lv * 100.0f);
+                    enter_turn(EL_TURN90, dist_mm, yaw, tick_ms,
+                               (float)s_wide_dir);
+                    s_turn_pre = 1u;            /* enter_turn 会清，置回 */
+                    s_pre_wide = 1u;            /* 宽黑触发：跳过"中止判据" */
                     break;
                 }
 
@@ -957,7 +1215,29 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
                     break;
                 }
 
-                if (ctrl_pred_mabs() < CFG_GAP_MABS) {
+                /* 【2026-11-26 停下这条判据 —— 它就是"转完弯不循迹、保持航向"的元凶】
+                 *
+                 * 判据含义：丢线前 5 拍的 |err| 平均 < 0.35 → 认定"线一直居中，
+                 * 所以这是断口"→ 直接进 EL_BLIND。
+                 *
+                 * 问题：EL_BLIND 里转向不是靠 8 路，而是靠 ctrl_core 的**外推**
+                 * （e = 最后误差 + 斜率×里程）。而这条判据只在线**居中**时才成立，
+                 * 于是外推的斜率≈0、最后误差≈0 → e≈0 → 位置环输出 0，
+                 * 航向保持接管。现场看到的就是"线明明在左边，车不拉回来，
+                 * 像定速巡航一样直着冲"。
+                 *
+                 * 实测代价（run_210723，450 mm/s）：
+                 *   4.763 el=2 dist=2424 err=-50     ← 第 2 个弯转完，回到直道
+                 *   4.919 el=5 dist=2454 mabs=10     ← 23 mm 后丢线，被判成"断口"
+                 *   4.919~10.59 raw=FF、w=0、v=200   ← 1.14 m 全程不循迹，一直冲到
+                 *                                       撞上另一条线（raw=00 全黑）才复位
+                 * 300 mm/s 时同一个弯转完车是贴在线上的，不会丢线 → 从不进这里，
+                 * 所以这条判据一直"潜伏"，一提速就爆。
+                 *
+                 * 断口现在由上面的 blind_want()（转弯次数 + 里程窗）判，
+                 * 那个是标定过的、和灰度无关的信息源。这里只在**里程窗没配置**
+                 * （换赛道没重标）时才退回旧的灰度兜底，保证不丢功能。 */
+                if (!blind_win_on() && (ctrl_pred_mabs() < CFG_GAP_MABS)) {
                     s_d_blind = dist_mm;
                     enter(EL_BLIND, dist_mm, yaw, tick_ms);
                     break;
@@ -1071,14 +1351,28 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
             break;
         }
 
-        /* 5) 弯道：大误差持续 */
-        if (line && (err > FSM_CORNER_ERR || err < -FSM_CORNER_ERR)) {
-            if (s_t_corner == 0u) s_t_corner = tick_ms;
-            if (tick_ms - s_t_corner >= FSM_CORNER_HOLD_MS) {
-                enter(EL_CORNER, dist_mm, yaw, tick_ms);
+        /* 5) 弯道：大误差持续
+         *
+         * 【2026-11-26】刚用直拐模式拐完的路口必须屏蔽这条。
+         * 拐完那一刻车身还偏 20~40 mm、err 卡在 2~3，正好满足"大误差持续 50 ms"，
+         * 于是同一个直角被当成"新弯道"再拐一次（run_221833 2.484：yaw=−117、raw=F8、err=2
+         * → 立刻 el=3；run_221517 2.322 同样）。第二次拐的方向是错的，一圈就废了。
+         * 冷却 CFG_FLY_COOL_MM(200 mm)：实测同轮两个真直角间隔最短 299 mm（run_225338），
+         * 350 会挡掉第二个弯；改 200 时收手点已在宽黑之后 >50 mm，仍够用。 */
+        {
+            uint8_t fly_guard = (uint8_t)(s_fly_on ||
+                                          ((s_d_turn_exit >= 0) &&
+                                           ((dist_mm - s_d_turn_exit) <
+                                            (int32_t)CFG_FLY_COOL_MM)));
+            if (line && !fly_guard &&
+                (err > FSM_CORNER_ERR || err < -FSM_CORNER_ERR)) {
+                if (s_t_corner == 0u) s_t_corner = tick_ms;
+                if (tick_ms - s_t_corner >= FSM_CORNER_HOLD_MS) {
+                    enter(EL_CORNER, dist_mm, yaw, tick_ms);
+                }
+            } else {
+                s_t_corner = 0u;
             }
-        } else {
-            s_t_corner = 0u;
         }
         break;
 
@@ -1279,8 +1573,11 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
         const loop_cfg_t *cfg = &s_loop_tbl[s_loop_kind];
 
         s_o.yaw_hold = 0u;
-        s_o.kp_scale = 1.0f;
-        /* 有边线就跟线（六边形的边是实线），没线才用偏置兜住 */
+        /* 【2026-11-27 23:10】入口段限舵，见 app_config.h 的 CFG_LOOP_ARM_KP 注释：
+         * 三趟实测 el=7 第一帧 −22/−61 都进得去，−136 就滑过入口没进去。
+         * 只在 s_d_loop 之后 200 mm 内把 P/D 压到 0.55，稳定绕行段仍给满舵。 */
+        s_o.kp_scale = ((dist_mm - s_d_loop) <= (int32_t)CFG_LOOP_ARM_MM)
+                           ? CFG_LOOP_ARM_KP : 1.0f;
         s_o.e_bias = (line) ? 0.0f
                             : ((s_loop_dir < 0) ? -FSM_LOOP_BIAS : FSM_LOOP_BIAS);
         set_speed_target(s_v_loop[s_loop_kind]);
@@ -1341,6 +1638,14 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
          * 必须切到定角转弯。要求连续丢线 ≥ Blind_ARM_MS 再动手，防抖动误判。 */
         if (!line) {
             if (s_t_lost == 0u) s_t_lost = tick_ms;
+
+            /* 【2026-11-27 · 同 STRAIGHT】盲走判据成立就第一拍切，不等确认窗，
+             * 理由见 EL_STRAIGHT 里那段长注释（丢线瞬间被外推打舵甩偏）。 */
+            if (blind_past_turn(dist_mm) && blind_want(dist_mm)) {
+                blind_go(dist_mm, yaw, tick_ms, 0u);
+                break;
+            }
+
             if ((tick_ms - s_t_lost) >=
                 ((absf(s_err_lv) >= CFG_TURN_ARM_ERR)
                      ? (uint32_t)s_confirm_fast : (uint32_t)s_confirm_slow)) {
@@ -1430,6 +1735,22 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
              * 但把每次入弯的初速拉到同一量级。 */
             uint32_t brake_ms = s_turn_pre ? (uint32_t)CFG_PRE_TURN_BRAKE_MS
                                            : (uint32_t)g_turn_brake;
+            /* 【2026-11-30 提速配套】按入弯速度把刹车相拉长到 CFG_TURN_ENTRY_V。
+             * 计算用 CFG_V_RAMP（ctrl_core 的实际斜率限制），不是拍脑袋的固定值：
+             *   300 进弯 → 83 ms ≈ 原来的 80 ms（行为不变，仍是验证过的 ~204）
+             *   400 进弯 → 167 ms（这才是 400 能跑弯的前提）
+             * 上限 CFG_TURN_BRAKE_MAX_MS 只用来防呆。 */
+            {
+                uint32_t need = 0u;
+                if (s_v_turn_entry > CFG_TURN_ENTRY_V) {
+                    need = (uint32_t)((s_v_turn_entry - CFG_TURN_ENTRY_V) *
+                                      1000.0f / CFG_V_RAMP);
+                }
+                if (brake_ms < need) brake_ms = need;
+                if (brake_ms > (uint32_t)CFG_TURN_BRAKE_MAX_MS) {
+                    brake_ms = (uint32_t)CFG_TURN_BRAKE_MAX_MS;
+                }
+            }
             if ((uint32_t)(tick_ms - s_t_enter) < brake_ms) {
                 s_o.w_mode   = 0u;      /* 不转 */
                 s_o.kp_scale = 0.0f;    /* 也不用位置环 */
@@ -1602,7 +1923,11 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
      * 转完 90° 之后线在哪里是未知的（可能就在车下，也可能要往前蹭几厘米），
      * 所以低速直行 + 打开循迹，连续 2 拍看到线才算重新锁定。 */
     case EL_SEEK:
-        s_o.kp_scale = 1.0f;
+        /* 【2026-11-26】SEEK 段单独把位置环增益压低，见 CFG_SEEK_KP_SCALE。
+         * 出弯后车身已经对正、只剩几十毫米横移，用 1.0 的增益（450 的 kp=85）
+         * 会打出 220 °/s 的角速度 —— 180 mm/s 下半径 47 mm，等于原地打转，
+         * 车尾甩 41° 再甩回来。降到 0.30 让车"边走边转"，横移靠前进补回来。 */
+        s_o.kp_scale = CFG_SEEK_KP_SCALE;
         s_o.e_bias   = 0.0f;
         s_o.yaw_hold = 0u;
         set_speed_target(CFG_V_SEEK);
@@ -1617,6 +1942,28 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
             break;
         }
 
+        /* 【2026-11-27 · 第四个调用点】SEEK 里丢线，同样要判是不是"断口"。
+         *
+         * 这就是文件头 337 行记过的同一个坑第三次发作：blind_want() 原来只有
+         * STRAIGHT 和 CORNER 两个调用点，SEEK 是个漏网的状态。
+         * run_231401 实测：第 7 个弯是在线已经丢了的状态下触发的（c=0 e=0），
+         * 转完 103.5° 出弯时 err_lv=150 带着偏移，于是落进 SEEK 而不是 STRAIGHT
+         * —— 明明 7 个弯都转对了，却因为走错出口分支，断口处根本没有机会触发盲走，
+         * SEEK 跟线 1.4 s 后 raw=FF，直接超时 → EL_STOP 停在断口前。
+         *
+         * 判据与另外两处完全一致：先按"丢线前的误差"分快慢档确认（防止单拍抖动），
+         * 再交给 blind_want()（转弯次数 + 最近两弯同向）。 */
+        if (!line) {
+            if (s_t_lost == 0u) s_t_lost = tick_ms;
+            /* 同 STRAIGHT / CORNER：判据成立就第一拍切，不留外推打舵的窗口。 */
+            if (blind_past_turn(dist_mm) && blind_want(dist_mm)) {
+                blind_go(dist_mm, yaw, tick_ms, 0u);
+                break;
+            }
+        } else {
+            s_t_lost = 0u;
+        }
+
         /* 【回中判据 2026-11-24】必须把 err 拉回 CFG_SEEK_CENTER_ERR 以内才算
          * "重新锁定"，才允许回 STRAIGHT。
          *
@@ -1625,13 +1972,31 @@ void fsm_step(const track_feat_t *trk, const imu_t *imu,
          * 偏差（w_ref=55*3.0=165°/s）→ 一把扫过线冲到另一侧 → 再拉回来 → 一路摆。
          * 实测日志里 [el] 13 常常根本不出现，就是 SEEK 只活了不到一拍。
          *
-         * 现在：低速（180）+ 位置环打开，先在 SEEK 里把车拉回中间再走。 */
-        if (line && (absf(err) < CFG_SEEK_CENTER_ERR)) {
-            if (++s_relock >= FSM_RELOCK_CYCLES) {
+         * 现在：低速（180）+ 位置环打开，先在 SEEK 里把车拉回中间再走。
+         *
+         * 【2026-11-26 再加一条：车身不许还在打转】
+         * 光看 |err| 会被"斜着切线"骗过去：err=0 那一拍车可能正以 50~60 °/s
+         * 往线里转，交回直道就把侧向速度按 450/180 放大 2.5 倍，一过线就扫出去。
+         * 实测 run_211709 第 1 个弯：err 在 764 过零、yaw 还在 77→64 地掉，
+         * 收手后 82 mm 内 err 从 0 冲到 -3，直接跑出视野，第 2 个弯就没救了。
+         * 详见 app_config.h 的 CFG_SEEK_SETTLE_DPS。 */
+        if (line && (absf(err) < CFG_SEEK_HOLD_ERR) &&
+            (gyro_abs < CFG_SEEK_SETTLE_DPS)) {
+            /* 【2026-11-26 再加：必须"沿着线走够一段"才算贴上线】
+             * 传感器在转心前方，原地转 1° 它就横移 1.7 mm —— 所以 err=0 可以用
+             * 16° 的原地旋转换出来，那时车头跟线并不平行。实测 run_213631：
+             * SEEK 在 err=0 放行，55 mm 后 err=-2，被判成弯道、反向转了 105°，
+             * 然后盲走找不到线、停车。判据改成按**里程**累计，见 CFG_SEEK_HOLD_MM。 */
+            if (!s_seek_run) {
+                s_seek_run = 1u;
+                s_seek_d0  = dist_mm;
+            }
+            if ((uint32_t)(dist_mm - s_seek_d0) >= (uint32_t)CFG_SEEK_HOLD_MM) {
                 enter(EL_STRAIGHT, dist_mm, yaw, tick_ms);
                 break;
             }
         } else {
+            s_seek_run = 0u;
             s_relock = 0u;
         }
 
@@ -1669,6 +2034,17 @@ void fsm_set_speeds(float v_straight, float v_corner)
 {
     if (v_straight > 0.0f) s_v_straight = v_straight;
     if (v_corner   > 0.0f) s_v_corner   = v_corner;
+}
+
+/* 长直道加速值（串口 S 的第 7 个参数）。v <= 0 表示不改。 */
+void fsm_set_boost(float v)
+{
+    if (v > 0.0f) s_v_boost = v;
+}
+
+void fsm_get_boost(float *v)
+{
+    if (v) *v = s_v_boost;
 }
 
 /* 环岛速度（串口 S 命令）：v <= 0 表示不改 */
@@ -1816,7 +2192,8 @@ void fsm_set_turncount(int min_turns, int req_dir, int reset)
         s_dir_h2     = 0;
     }
     if (min_turns > 0)                 s_blind_min_cnt = (float)min_turns;
-    if (req_dir >= -1 && req_dir <= 1) s_blind_req_dir = (int8_t)req_dir;
+    /* 2 = 最后两弯同向（与地图朝向无关），见 CFG_BLIND_REQ_DIR 注释 */
+    if (req_dir >= -1 && req_dir <= 2) s_blind_req_dir = (int8_t)req_dir;
 }
 
 /* ---------------- 盲走里程窗（串口 'M' 命令） ----------------

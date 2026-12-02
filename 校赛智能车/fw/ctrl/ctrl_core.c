@@ -101,6 +101,10 @@ static vision_t     s_vis;
 
 static float    s_v_meas_l;static float    s_v_meas_r;
 static float    s_yaw_ref;
+/* 上一拍实际下发的转向角速度（°/s）。
+ * 用途：LOSS_AUTOPILOT 模式下判断"现在是正在拐弯"还是"真的丢了线"。
+ * 写在这里而不是状态机里，是因为丢线故障的判定在控制之前，只能看历史值。 */
+static float    s_w_prev;
 static int32_t  s_dist_mm;
 /* 【2026-11-22 修】里程用浮点累加，对外仍以整数 mm 暴露。
  *
@@ -133,6 +137,9 @@ static int8_t   s_track_rc;      /* 上次循迹 I2C 读取返回码，供台架
 static uint8_t  s_trk_div;       /* 循迹读取降频计数器（100 Hz） */
 static uint32_t s_ticks;         /* 控制环节拍计数，用于实测循环频率 */
 static uint32_t s_track_ok_ms;
+/* 最后一次"真正看到线"的时刻。s_track_ok_ms 会被白名单（盲走/转弯白名单）刷新，
+ * 所以它不能用来量"连续多久没线"；这个量只在线真的有效时才更新。 */
+static uint32_t s_line_ok_ms;
 static uint32_t s_cmd_ms;
 static uint32_t s_vbat_ms;
 static uint16_t s_vbat_mv;
@@ -217,6 +224,7 @@ void ctrl_init(void)
     s_v_meas_l = 0.0f;
     s_v_meas_r = 0.0f;
     s_yaw_ref  = 0.0f;
+    s_w_prev   = 0.0f;
     s_dist_mm  = 0;
     s_dist_acc = 0.0f;
     s_remote_l = 0;
@@ -230,6 +238,7 @@ void ctrl_init(void)
     s_fsm_div  = 0u;
     s_tick_ms  = 0u;
     s_track_ok_ms = HAL_GetTick();
+    s_line_ok_ms  = HAL_GetTick();
     s_cmd_ms   = HAL_GetTick();
     s_vbat_ms  = 0u;
     s_vbat_mv  = 0u;
@@ -502,7 +511,10 @@ void ctrl_step(void)
         trc = bsp_track_read(&s_feat);
         s_track_rc = (int8_t)trc;
         if (trc == 0) {
-            if (s_feat.valid && !s_feat.junction) s_track_ok_ms = now;
+            if (s_feat.valid && !s_feat.junction) {
+                s_track_ok_ms = now;
+                s_line_ok_ms  = now;   /* 真看到线了，量"连续没线"的计时器归零 */
+            }
         } else {
             s_feat.valid = 0u;      /* 读失败：当作丢线，绝不能拿旧数据继续控 */
             s_feat.junction = 0u;
@@ -521,6 +533,17 @@ void ctrl_step(void)
         uint8_t el = (uint8_t)fsm_out()->el;
         if (el == EL_BLIND || el == EL_CROSS || el == EL_TURN90 || el == EL_SEEK ||
             el == EL_LOOP_IN || el == EL_LOOP_RUN || el == EL_LOOP_OUT) {
+            s_track_ok_ms = now;
+        }
+        /* 【LOSS_AUTOPILOT 2026-11-26】直道里"不减速硬拐直角"这一段，
+         * 视线本来就在弯角上、8 路全白，这完全正常，不能算丢线故障。
+         * 反过来，300 ms 的保险丝会在车拐到一半时把电机掐断 ——
+         * 实测 run_215544：w 188→143→0，靠惯性滑到 91° 停在弯心，再也起不来。
+         * 判据用上一拍下发的转向量：还在大幅打舵 = 正在拐弯，不是真丢线。
+         * 上限 CFG_LOSS_TURN_MS：拐了这么久还看不见线就认账，保险丝照常动作。 */
+        if (CFG_LOSS_AUTOPILOT && (el == EL_STRAIGHT) &&
+            (fabsf(s_w_prev) > CFG_LOSS_TURN_W) &&
+            ((uint32_t)(now - s_line_ok_ms) < CFG_LOSS_TURN_MS)) {
             s_track_ok_ms = now;
         }
     }
@@ -724,7 +747,8 @@ void ctrl_step(void)
         s_e_last    = s_feat.err;
         s_e_last_ms = now;
         e = s_feat.err;
-    } else if ((uint32_t)(now - s_e_last_ms) < CFG_PRED_TIMEOUT_MS) {
+    } else if ((uint32_t)(now - s_e_last_ms) <
+               (CFG_LOSS_AUTOPILOT ? CFG_PRED_TIMEOUT_AP_MS : CFG_PRED_TIMEOUT_MS)) {
         /* 外推：误差 = 最后一次 + 斜率 × 走过的里程 */
         float pred = s_e_last + s_pred_slope * (float)(s_dist_mm - s_e_last_d0);
         if (pred >  CFG_PRED_MAX) pred =  CFG_PRED_MAX;
@@ -780,15 +804,33 @@ void ctrl_step(void)
          *
          * 2026-11-22 修正：原来写的是 dh=(yaw-ref) 且不带符号，
          * 只在"右转时 yaw 变小"的模块约定下才是负反馈；约定相反时变成正反馈，
-         * 车会朝一边跑飞 —— 这正是"盲走一走就偏"的典型症状。 */
-        if (imu_ok && fo->yaw_hold &&
-            (fo->yaw_hard || !line_ok || fabsf(e) < CFG_YAW_HOLD_ERR_MAX)) {
-            float dh = wrap180f(s_yaw_ref - s_imu.yaw_deg);
-            w_ref += g_yaw_sgn * s_p.yaw_hold_kp * dh;
-            /* 参考缓慢跟随当前朝向，所以是 -= （dh 已反向）。
-             * 硬保持模式**不跟随**：否则参考会被漂移一路拖走，等于没有保持。 */
-            if (!fo->yaw_hard && line_ok && fabsf(e) < CFG_YAW_HOLD_ERR_MAX) {
-                s_yaw_ref -= 0.05f * dh;
+         * 车会朝一边跑飞 —— 这正是"盲走一走就偏"的典型症状。
+         *
+         * 【LOSS_AUTOPILOT 2026-11-26】补线硬拐直角时，航向保持会跟外推对着干。
+         * 实测 run_220007：位置项给 +220°/s（err 饱和），航向保持按旧参考往回拉，
+         * dh=32° 就是 −80，dh=88° 正好抵消成 0 —— 日志里 w 一路 189→137→97→67→48→34→23→0，
+         * 车"越转越不转"，最后直着冲出去 500 mm。
+         * 原因很朴素：航向保持的参考是**转弯前的朝向**，而这时我们本来就是要离开它。
+         * 所以：位置项已经在追一个饱和误差时，航向保持让路（yaw_hard 优先，不受影响）。 */
+        {
+            uint8_t hold_on = (uint8_t)(fo->yaw_hard || !line_ok ||
+                                        fabsf(e) < CFG_YAW_HOLD_ERR_MAX);
+            if (CFG_LOSS_AUTOPILOT && imu_ok && !fo->yaw_hard && !line_ok &&
+                (fabsf(e) >= CFG_YAW_HOLD_ERR_MAX)) {
+                hold_on = 0u;   /* 正在按补线硬拐直角：旧朝向作废，别把车拉回去 */
+                /* 同时把参考一直跟着车头走。否则等新线进视野、|e| 落进 1.2 时，
+                 * 航向保持会拿"转弯前那个朝向"（差 90°）来算 dh，当场 −225 °/s
+                 * 把车甩回去 —— 比不转还糟。跟着走之后 dh≈0，接力是平滑的。 */
+                s_yaw_ref = s_imu.yaw_deg;
+            }
+            if (imu_ok && fo->yaw_hold && hold_on) {
+                float dh = wrap180f(s_yaw_ref - s_imu.yaw_deg);
+                w_ref += g_yaw_sgn * s_p.yaw_hold_kp * dh;
+                /* 参考缓慢跟随当前朝向，所以是 -= （dh 已反向）。
+                 * 硬保持模式**不跟随**：否则参考会被漂移一路拖走，等于没有保持。 */
+                if (!fo->yaw_hard && line_ok && fabsf(e) < CFG_YAW_HOLD_ERR_MAX) {
+                    s_yaw_ref -= 0.05f * dh;
+                }
             }
         }
 
@@ -935,4 +977,7 @@ publish:
     s_sh.s.tick_ms    = now;
     s_sh.s.ctrl_ticks = s_ticks;
     st_pub_end(&s_sh);
+
+    /* 供下一拍的"丢线故障"判定使用（见 4.x 段的白名单） */
+    s_w_prev = w_ref;
 }
