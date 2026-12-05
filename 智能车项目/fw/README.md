@@ -1,4 +1,4 @@
-# 校赛智能车 · 软件骨架（v0.1）
+# 智能车项目 · 固件与开发记录
 
 STM32F407ZGT6 + 8 路循迹 + HWT101 + K230 + TB6612 + HC06
 技术栈：**CubeMX + HAL + FreeRTOS(CMSIS-RTOS2) + 纯 C99 算法层**
